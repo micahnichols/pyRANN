@@ -330,7 +330,7 @@ class system:
             Integer timestep
         """
         if value is None:
-            timestep = 0
+            value = 1
         timestep = value
         self.__timestep = timestep
 

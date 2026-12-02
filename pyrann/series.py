@@ -391,12 +391,12 @@ class series:
                    # if self.systems[nn].force != None:
                    if self.systems[nn]._do_force:
                        # f = self.systems[nn].force
-                       file.write("%d %d %.9f %.9f %.9f %.9f %.9f %.9f\n" % (i+1, self.systems[nn].types[i],
+                       file.write("%d %d %.9f %.9f %.9f %.9f %.9f %.9f\n" % (self.systems[nn].ids[i], self.systems[nn].types[i],
                                                                  x[0][i], x[1][i], x[2][i],
                                                                  f[0][i], f[1][i], f[2][i]))
                    else:
                        # TODO - FIX TO WHERE FORCES ARE NOT WRITTEN IF _do_force == False
-                       file.write("%d %d %.9f %.9f %.9f\n" % (i+1, self.systems[nn].types[i],
+                       file.write("%d %d %.9f %.9f %.9f\n" % (self.systems[nn].ids[i], self.systems[nn].types[i],
                                                                  x[0][i], x[1][i], x[2][i]))
             file.close()
         elif filetype == 'cfg':

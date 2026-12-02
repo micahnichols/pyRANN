@@ -399,7 +399,7 @@ class processing:
                                           for j in range(a[i].inum)])
                 local_id = np.array([a.id(i)[j] for i in range(a.nsims) for j in range(a[i].inum)], dtype=np.int64)
                 features = np.array([a.feature(i,j) for i in range(a.nsims) for j in range(a[i].inum)], dtype=np.float64)
-                types = np.array([a[i].types(j) for i in range(a.nsims) for j in range(a[i].inum)], dtype=int)
+                types = np.array([a[i].types[j] for i in range(a.nsims) for j in range(a[i].inum)], dtype=int)
 
                 self.pair_rann = a
             else:
@@ -619,7 +619,7 @@ class processing:
         if not np.any(self.features) or not np.any(self.global_sim_num):
             raise ValueError('Please set features and global_sim_num before calling this function.')
 
-        model = NearestNeighbors(n_neighbors=100)
+        model = NearestNeighbors(n_neighbors=100, n_jobs=-1)
         model.fit(self.features)
         dd, ii = model.kneighbors(self.features)
 
@@ -629,8 +629,8 @@ class processing:
         n_points = len(ii)
         k = ii.shape[1]
 
-        neighbor_sims = global_sim[ii]
-        same_sim = (neighbor_sims == global_sim[:, None])
+        neighbor_sims = self.global_sim_num[ii]
+        same_sim = (neighbor_sims == self.global_sim_num[:, None])
         valid = (~same_sim)
 
         has_valid = valid.any(axis=1)
@@ -656,7 +656,7 @@ class processing:
         if metric == None:
 
             # deleted = np.zeros(len(self.global_sim_num))
-            model = NearestNeighbors(n_neighbors=100)
+            model = NearestNeighbors(n_neighbors=100, n_jobs=-1)
             model.fit(self.features)
             dd, ii = model.kneighbors(self.features)
 
@@ -771,41 +771,33 @@ class processing:
 
             # deleted = np.zeros(len(self.global_sim_num))
             if self.ntypes == 1:
-                model = NearestNeighbors(n_neighbors=100)
+                model = NearestNeighbors(n_neighbors=100, n_jobs=-1)
                 model.fit(self.features)
                 dd, ii = model.kneighbors(self.features)
             else:
-                dd_list = []
-                ii_list = []
-                local_list = []
-                global_list = []
-                model = NearestNeighbors(n_neighbors=100)
+                # Neighbors are searched within each element type. kneighbors returns
+                # indices into that type's subset, so map them back to global atom
+                # indices and store each row at its atom's global position.
+                n_atoms = len(self.global_sim_num)
+                dd = np.empty((n_atoms, 100))
+                ii = np.empty((n_atoms, 100), dtype=int)
+                model = NearestNeighbors(n_neighbors=100, n_jobs=-1)
                 for i in range(1, self.ntypes+1):
-                    # model = NearestNeighbors(n_neighbors=100)
-                    model.fit(self.features[f'{i}'])
-                    dd, ii = model.kneighbors(self.features[f'{i}'])
-                    dd_list.append(dd)
-                    # global_temp = np.array([self.global_sim_num[self.types==i-1]])
-                    global_temp = self.global_sim_num[self.types==i-1]
-                    global_list.append(global_temp)
-                    local_id_temp = self.local_id[self.types==i-1]
-                    local_list.append(local_id_temp)
-                    # id_temp = self.local
-                    new_ii = global_temp[ii]
-                    ii_list.append(ii)
-
-                dd = np.array([j for i in dd_list for j in i])
-                ii = np.array([j for i in ii_list for j in i])
-                local_array = np.array([j for i in local_list for j in i])
-                global_array = np.array([j for i in global_list for j in i])
-                sort_array = np.array([[global_array[i], local_array[i]] for i in range(len(global_array))])
-                sort_index = np.lexsort((sort_array[:,1], sort_array[:,0]))
-                dd = dd[sort_index]
-                ii = ii[sort_index]
+                    type_idx = np.flatnonzero(self.types == i-1)
+                    if isinstance(self.features, dict):
+                        type_features = self.features[f'{i}']
+                    else:
+                        type_features = self.features[type_idx]
+                    model.fit(type_features)
+                    dd_type, ii_type = model.kneighbors(type_features)
+                    dd[type_idx] = dd_type
+                    ii[type_idx] = type_idx[ii_type]
 
             global_unique, global_index = np.unique(self.global_sim_num, return_index=True)
             global_unique = self.global_sim_num[global_index]
             loop_size = int(len(global_unique)*(percent/100))
+
+            save_dd = dd
 
             deleted = np.zeros(len(global_unique))
 
@@ -816,24 +808,42 @@ class processing:
             q75 = np.percentile(dd, 75, axis=1, keepdims=True)
             iqr = q75 - q25
             threshold = q75 + 1.5*iqr
-            masked_array = np.ma.masked_greater_equal(dd, threshold)
+            mask = np.ma.getmaskarray(np.ma.masked_greater_equal(dd, threshold))
 
             neighbor_sims = self.global_sim_num[ii]
             same_sim = (neighbor_sims == self.global_sim_num[:,None])
             valid = ~same_sim
-            del_sim_num = int(len(global_unique))+1000
+
+            # Deleting a simulation only changes the rows that have it as a neighbor,
+            # so per-row densities are cached and only those rows are recomputed.
+            # Inverted index: sim number -> flat positions in neighbor_sims.
+            flat_order = np.argsort(neighbor_sims.ravel(), kind='stable')
+            flat_sorted = neighbor_sims.ravel()[flat_order]
+            row_of = flat_order // k
+            all_rows = np.arange(n_points)
+            avg_dens = np.empty(n_points)
+            std_dens = np.empty(n_points)
+            count = np.bincount(self.global_sim_num)
+
+            del_sim_num = None
+            # has_valid uses the previous iteration's mask, so rows changed last
+            # iteration must be recomputed again this iteration.
+            prev_rows = all_rows
             while min_threshold > 1e-3:
-                # neighbor_sims = self.global_sim_num[ii]
+                if del_sim_num is None:
+                    cur_rows = all_rows
+                else:
+                    lo, hi = np.searchsorted(flat_sorted, [del_sim_num, del_sim_num+1])
+                    valid.ravel()[flat_order[lo:hi]] = False
+                    cur_rows = np.unique(row_of[lo:hi])
+                rows = np.union1d(cur_rows, prev_rows)
+                prev_rows = cur_rows
 
-                # same_sim = (neighbor_sims == self.global_sim_num[:, None])
-                # nbr_deleted = deleted[neighbor_sims]
-
-
-                # valid = (~same_sim) & (nbr_deleted == 0)
-                newly_deleted = (neighbor_sims == del_sim_num)
-                valid[newly_deleted] = False
-                has_valid = (valid.any(axis=1)) & (masked_array.any(axis=1))
-                masked_array = np.ma.masked_where(~valid, masked_array)
+                valid_rows = valid[rows]
+                prev_masked = np.ma.MaskedArray(dd[rows], mask=mask[rows])
+                mask[rows] |= ~valid_rows
+                masked_array = np.ma.MaskedArray(dd[rows], mask=mask[rows])
+                has_valid = (valid_rows.any(axis=1)) & (prev_masked.any(axis=1))
                 avg_dist = np.where(
                         has_valid,
                         np.mean(masked_array, axis=1),
@@ -845,9 +855,9 @@ class processing:
                         1.0e12
                         )
                 avg_dist = np.ma.masked_where(avg_dist == -1, avg_dist)
-                avg_dens = 1.0 / avg_dist
-                std_dens = np.ma.masked_where(std_dist == 1.0e12, std_dist)
-                count = np.bincount(self.global_sim_num)
+                # bincount only sees the underlying data of the masked arrays
+                avg_dens[rows] = np.ma.getdata(1.0 / avg_dist)
+                std_dens[rows] = np.ma.getdata(np.ma.masked_where(std_dist == 1.0e12, std_dist))
                 sum_x = np.bincount(self.global_sim_num, weights=avg_dens)
                 mean = sum_x / count
                 sum_std = np.bincount(self.global_sim_num, weights=std_dens)
@@ -862,6 +872,10 @@ class processing:
                                   cv[global_unique],
                                   1.0e8)
                 del_pos = int(np.argmin(metric))
+                # Every remaining sim has cv >= 1e8 (or none remain), so argmin picked an
+                # already deleted sim; nothing can change from here and the loop would never end.
+                if deleted[global_unique][del_pos] != 0:
+                    break
                 del_sim_num = int(global_unique[del_pos])
 
                 deleted = np.where(

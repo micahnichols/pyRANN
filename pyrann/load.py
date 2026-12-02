@@ -52,7 +52,9 @@ def load(filename: str,
             raise ValueError(f'Either filetype must be given or the file extension '
             'must be one of the following:\n{ext_keys}')
     else:
-        filename = '.'.join([filename, filetype])
+        # filename = '.'.join([filename, filetype])
+        if not filetype.lower() in ext_keys:
+            raise ValueError(f'{filetype} is not a valid filetype ')
     if series:
         if filetype.lower() != 'dump' and filetype.lower() != 'cfg':
             raise ValueError('Currently, only a dump file or a cfg file containing multiple timesteps '
